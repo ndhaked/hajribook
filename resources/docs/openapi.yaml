@@ -1,0 +1,792 @@
+openapi: 3.0.3
+info:
+  title: Hajri Book — App API
+  version: "2.0-draft"
+  description: |
+    The API the Hajri Book Android/iOS app talks to. Source of truth: `API.md` (v2 draft).
+
+    **Built so far:** Auth (§2) and Profile (§3). Sync (§4), Links and access codes (§5, §2.10) and the
+    worker endpoints (§6) are not built yet and are not listed here.
+
+    ## Conventions (API.md §1)
+    - **Envelope.** Every response is `{ "success": true, "data": … }` or
+      `{ "success": false, "error": { "code", "message", …extra } }`. Map `error.code` to your i18n key;
+      `message` is for logs only. Extra data (`fields`, `retryAfter`, `attemptsLeft`, `reason`, …) is inside `error`.
+    - **Auth.** `Authorization: Bearer <accessToken>` on every endpoint except those marked 🔓.
+      The access token lives 15 minutes; refresh it with `/auth/refresh` when it expires within 60 s,
+      or once after a `401 TOKEN_EXPIRED`. If the refresh fails (`REFRESH_INVALID`), log out.
+      A `401` from `/auth/*` (e.g. wrong password) is a normal error, not an expired session.
+    - **Refresh tokens** last 30 days and rotate on every refresh: always store the new one.
+      Sending an old (already used) refresh token logs that device out.
+    - **Headers on every call:** `X-Device-Id: <uuid made once per install>`, `Accept-Language: hi | en`
+      (OTP emails use this language).
+    - **IDs** are UUIDv7 strings. **Timestamps** are epoch milliseconds. **Dates** are `YYYY-MM-DD`.
+      **Money** is integer rupees. **Mobile** is 10 digits, `^[6-9]\d{9}$`, no `+91`. **Email** is lowercase.
+    - **HTTP status:** 200 ok · 201 created · 400 validation · 401 token missing/expired · 403 not allowed / account
+      state · 404 not found · 409 conflict · 413 file too large · 415 wrong file type · 422 business rule ·
+      429 rate limited · 5xx server.
+
+    ## Testing (local and staging only)
+    - With `HAJRI_DEV_OTP=true` on the server, OTP challenges include `devOtp` (the code itself), and
+      `GET /dev/otp/latest` returns the last code for an email (header `X-Dev-Key`).
+    - With `AUTO_APPROVE_CONTRACTORS=true`, contractors are active right after the email OTP.
+    - Demo app users (local seed data) all use the password `Hajri2026`, e.g. contractor `9876543210`,
+      worker `9812345601`.
+
+servers:
+  - url: /v1
+    description: This server
+
+tags:
+  - name: Auth
+    description: Signup, login, tokens and passwords (API.md §2)
+  - name: Profile
+    description: The signed-in user's own account (API.md §3)
+  - name: Dev
+    description: QA helpers. Only on local/staging servers with HAJRI_DEV_KEY set (API.md §7.1)
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/signup:
+    post:
+      tags: [Auth]
+      summary: 🔓 Start a signup
+      description: |
+        With an email: sends a 6-digit OTP to it and creates **nothing** until `/auth/signup/verify`.
+        A **worker without email** is created straight away and gets a session; contractors who already have
+        that mobile in their worker list are asked to approve the link (`worker.pendingLinks`).
+
+        `email` is required for `contractor`, optional for `worker`. `contractor` is required for `contractor`.
+
+        Errors: `VALIDATION_FAILED` 400 · `MOBILE_TAKEN` 409 · `EMAIL_TAKEN` 409 ·
+        `ACCOUNT_EXISTS_OTHER_ROLE` 409 (the mobile has an account with the other role) · `RATE_LIMITED` 429
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, name, mobile, password]
+              properties:
+                role: { type: string, enum: [contractor, worker] }
+                name: { type: string, maxLength: 150 }
+                mobile: { $ref: '#/components/schemas/Mobile' }
+                email: { type: string, format: email, nullable: true }
+                password: { type: string, minLength: 6, maxLength: 64 }
+                contractor:
+                  type: object
+                  required: [trade, firstSiteName]
+                  properties:
+                    trade: { type: string, maxLength: 100 }
+                    firstSiteName: { type: string, maxLength: 150 }
+            examples:
+              contractor:
+                summary: Contractor (OTP sent)
+                value:
+                  role: contractor
+                  name: Ramji Prajapat
+                  mobile: "9876543210"
+                  email: ramji.prajapat@gmail.com
+                  password: Hajri2026
+                  contractor: { trade: Civil contractor, firstSiteName: "Shanti Nagar, Block B" }
+              workerNoEmail:
+                summary: Worker without email (created at once)
+                value: { role: worker, name: Ramesh Yadav, mobile: "9812345611", password: ramesh1 }
+      responses:
+        "201":
+          description: Either an OTP challenge (session null), or a session for a worker without email (challenge null).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          challenge: { allOf: [{ $ref: '#/components/schemas/OtpChallenge' }], nullable: true }
+                          session: { allOf: [{ $ref: '#/components/schemas/Session' }], nullable: true }
+                          worker: { $ref: '#/components/schemas/WorkerLinkCounts' }
+        "400": { $ref: '#/components/responses/ValidationFailed' }
+        "409": { $ref: '#/components/responses/Conflict' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /auth/signup/verify:
+    post:
+      tags: [Auth]
+      summary: 🔓 Verify the signup OTP and create the account
+      description: |
+        Contractor: `session.account.contractor.status` is `pending_admin` (show "Account under review"); the
+        first site is created on the server. Worker: mobile matching has run; see `worker`. `worker` is null for contractors.
+
+        Errors: `OTP_INVALID` 400 (`error.attemptsLeft`, `error.fields.otp`) · `OTP_EXPIRED` 400 · `OTP_LOCKED` 429 ·
+        `CHALLENGE_NOT_FOUND` 404 · `MOBILE_TAKEN` / `EMAIL_TAKEN` 409 (someone finished signing up with it first)
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OtpInput' }
+      responses:
+        "200":
+          description: Account created and signed in
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          session: { $ref: '#/components/schemas/Session' }
+                          worker: { allOf: [{ $ref: '#/components/schemas/WorkerLinkCounts' }], nullable: true }
+        "400": { $ref: '#/components/responses/OtpError' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "409": { $ref: '#/components/responses/Conflict' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /auth/otp/resend:
+    post:
+      tags: [Auth]
+      summary: 🔓 Send a new code for the same challenge
+      description: |
+        Same `challengeId`, new code. Allowed once `resendAfter` has passed (30 s).
+
+        Errors: `RESEND_TOO_SOON` 429 (`error.retryAfter` seconds) · `RATE_LIMITED` 429 · `CHALLENGE_NOT_FOUND` 404
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challengeId]
+              properties:
+                challengeId: { type: string }
+      responses:
+        "200": { $ref: '#/components/responses/Challenge' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: 🔓 Log in
+      description: |
+        **A contractor waiting for admin approval logs in successfully** (200). Read
+        `account.contractor.status === "pending_admin"` and open the awaiting screen.
+
+        | Code | HTTP | Extra in `error` |
+        |---|---|---|
+        | `INVALID_CREDENTIALS` | 401 | — |
+        | `ACCOUNT_REJECTED` | 403 | `reason` |
+        | `ACCOUNT_SUSPENDED` | 403 | `reason` |
+        | `ROLE_NOT_ENABLED` | 403 | — |
+        | `TOO_MANY_ATTEMPTS` | 429 | `retryAfter` (5 wrong passwords per mobile per 15 min) |
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, mobile, password]
+              properties:
+                role: { type: string, enum: [contractor, worker] }
+                mobile: { $ref: '#/components/schemas/Mobile' }
+                password: { type: string }
+            examples:
+              contractor: { value: { role: contractor, mobile: "9876543210", password: Hajri2026 } }
+              worker: { value: { role: worker, mobile: "9812345601", password: Hajri2026 } }
+      responses:
+        "200": { $ref: '#/components/responses/Session' }
+        "400": { $ref: '#/components/responses/ValidationFailed' }
+        "401": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: 🔓 Get new access and refresh tokens
+      description: |
+        Returns a new access token **and** a new refresh token; store both. Each refresh token works once.
+
+        Errors: `REFRESH_INVALID` 401 → log out
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200": { $ref: '#/components/responses/Session' }
+        "401": { $ref: '#/components/responses/Error' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Log this device out
+      description: Ends the current session and all its refresh tokens.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200": { $ref: '#/components/responses/Empty' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: The signed-in account
+      description: Used by the "Account under review" screen ("Check again") and on app start.
+      responses:
+        "200": { $ref: '#/components/responses/Account' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+
+  /auth/password/forgot:
+    post:
+      tags: [Auth]
+      summary: 🔓 Forgot password — send an OTP
+      description: |
+        The OTP always goes to the account's **email**, whichever `channel` was used to find it.
+
+        - `{ "challenge": OtpChallenge }`: code sent.
+        - `{ "challenge": null, "noEmail": false }`: no account matches → `errNoAcc` / `errNoAccE`.
+        - `{ "challenge": null, "noEmail": true }`: the account has no email → offer the access code from the contractor.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, channel, identifier]
+              properties:
+                role: { type: string, enum: [contractor, worker] }
+                channel: { type: string, enum: [mobile, email] }
+                identifier: { type: string, description: The mobile or the email }
+            example: { role: contractor, channel: mobile, identifier: "9876543210" }
+      responses:
+        "200":
+          description: See the three shapes above
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          challenge: { allOf: [{ $ref: '#/components/schemas/OtpChallenge' }], nullable: true }
+                          noEmail: { type: boolean }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /auth/password/forgot/verify:
+    post:
+      tags: [Auth]
+      summary: 🔓 Verify the reset OTP → reset token
+      description: |
+        The reset token is valid for 15 minutes. Errors as for `/auth/signup/verify`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OtpInput' }
+      responses:
+        "200":
+          description: Reset token
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          resetToken: { type: string }
+                          expiresAt: { $ref: '#/components/schemas/EpochMs' }
+        "400": { $ref: '#/components/responses/OtpError' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /auth/password/reset:
+    post:
+      tags: [Auth]
+      summary: 🔓 Set a new password
+      description: |
+        Logs the account out on every device; log in again with the new password.
+
+        Errors: `RESET_TOKEN_INVALID` 400 · `VALIDATION_FAILED` 400 (`fields.newPassword`)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resetToken, newPassword]
+              properties:
+                resetToken: { type: string }
+                newPassword: { type: string, minLength: 6, maxLength: 64 }
+      responses:
+        "200": { $ref: '#/components/responses/Empty' }
+        "400": { $ref: '#/components/responses/ValidationFailed' }
+
+  /auth/password/change:
+    post:
+      tags: [Auth]
+      summary: Change password (knows the current one)
+      description: |
+        Returns fresh tokens for this device; other devices are logged out. The old refresh token of this
+        device stops working.
+
+        Errors: `CURRENT_PASSWORD_WRONG` 400 · `VALIDATION_FAILED` 400
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string }
+                newPassword: { type: string, minLength: 6, maxLength: 64 }
+      responses:
+        "200":
+          description: New session for this device
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          session: { $ref: '#/components/schemas/Session' }
+        "400": { $ref: '#/components/responses/ValidationFailed' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+
+  /auth/password/change/otp:
+    post:
+      tags: [Auth]
+      summary: Change password by email OTP (forgot the current one)
+      description: |
+        Sends an OTP to the account's email. Then `/auth/password/forgot/verify` → `/auth/password/reset`,
+        then `/auth/refresh` (if it fails, log in again).
+
+        Errors: `NO_EMAIL` 422
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        "200": { $ref: '#/components/responses/Challenge' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+        "422": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /me/profile:
+    get:
+      tags: [Profile]
+      summary: Get my profile
+      responses:
+        "200": { $ref: '#/components/responses/Account' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+    patch:
+      tags: [Profile]
+      summary: Update my profile
+      description: |
+        Send any subset of the fields. `null` clears a field (except `name`). `mobile` and `email` are ignored here.
+
+        Errors: `VALIDATION_FAILED` 400 (`fields.pincode` → `errPincode`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 150 }
+                photoUrl: { type: string, format: uri, nullable: true, description: A URL from /uploads/photo }
+                village: { type: string, nullable: true, maxLength: 100 }
+                city: { type: string, nullable: true, maxLength: 100 }
+                district: { type: string, nullable: true, maxLength: 100 }
+                state: { type: string, nullable: true, maxLength: 100 }
+                pincode: { type: string, nullable: true, pattern: '^[1-9]\d{5}$' }
+            example: { city: Jaipur, district: Jaipur, state: Rajasthan, pincode: "302001" }
+      responses:
+        "200": { $ref: '#/components/responses/Account' }
+        "400": { $ref: '#/components/responses/ValidationFailed' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+
+  /me/email/change:
+    post:
+      tags: [Profile]
+      summary: Change email — send an OTP to the new address
+      description: "Errors: `EMAIL_TAKEN` 409 · `RATE_LIMITED` 429"
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [newEmail]
+              properties:
+                newEmail: { type: string, format: email }
+      responses:
+        "200": { $ref: '#/components/responses/Challenge' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+        "409": { $ref: '#/components/responses/Conflict' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /me/email/verify:
+    post:
+      tags: [Profile]
+      summary: Change email — verify the OTP
+      description: Saves the new, verified email. Errors as for `/auth/signup/verify`, plus `EMAIL_TAKEN` 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OtpInput' }
+      responses:
+        "200": { $ref: '#/components/responses/Account' }
+        "400": { $ref: '#/components/responses/OtpError' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "409": { $ref: '#/components/responses/Conflict' }
+
+  /uploads/photo:
+    post:
+      tags: [Profile]
+      summary: Upload a photo
+      description: |
+        A JPEG of at most 300 KB (the app sends 200×200 px, quality 0.8). Put the returned URL in
+        `PATCH /me/profile` (`photoUrl`) or on a worker row.
+
+        Errors: `FILE_TOO_LARGE` 413 · `UNSUPPORTED_TYPE` 415
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                purpose: { type: string, enum: [account, worker], default: account }
+      responses:
+        "201":
+          description: Uploaded
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          url: { type: string, format: uri, example: "http://127.0.0.1:8070/storage/photos/account/0192….jpg" }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+        "413": { $ref: '#/components/responses/Error' }
+        "415": { $ref: '#/components/responses/Error' }
+
+  /me/delete:
+    post:
+      tags: [Profile]
+      summary: Delete my account (immediate, can't be undone)
+      description: |
+        Deletes every role of the account and all its sessions. After the 200, wipe local data and go to Login.
+        - **Worker:** contractors keep their worker rows, attendance and money; the rows become `unclaimed`.
+        - **Contractor:** the account and the whole book (sites, workers, attendance, transactions, link requests)
+          are deleted; those workers' mobiles are free for other contractors.
+
+        Other phones logged in to this account get `401` on their next call.
+
+        Errors: `CURRENT_PASSWORD_WRONG` 400 · `RATE_LIMITED` 429 (5 wrong passwords per 15 min)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          deleted: { type: boolean, example: true }
+        "400": { $ref: '#/components/responses/ValidationFailed' }
+        "401": { $ref: '#/components/responses/TokenExpired' }
+        "429": { $ref: '#/components/responses/RateLimited' }
+
+  /dev/otp/latest:
+    get:
+      tags: [Dev]
+      summary: 🔓 The last OTP sent to an email (QA only)
+      description: |
+        Only exists on local/staging servers with `HAJRI_DEV_KEY` set, and needs `HAJRI_DEV_OTP=true`.
+        Local key: `local-dev-key`.
+      security:
+        - devKey: []
+      parameters:
+        - name: email
+          in: query
+          required: true
+          schema: { type: string, format: email }
+      responses:
+        "200":
+          description: The code
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Ok'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          otp: { type: string, example: "482913" }
+        "403": { $ref: '#/components/responses/Error' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: The `accessToken` from login, signup/verify or refresh. Lives 15 minutes.
+    devKey:
+      type: apiKey
+      in: header
+      name: X-Dev-Key
+
+  parameters:
+    DeviceId:
+      name: X-Device-Id
+      in: header
+      description: A UUID made once per app install. Send it on every call.
+      schema: { type: string, format: uuid }
+    AcceptLanguage:
+      name: Accept-Language
+      in: header
+      description: The app's language. OTP emails are written in it.
+      schema: { type: string, enum: [hi, en], default: hi }
+
+  schemas:
+    Mobile:
+      type: string
+      pattern: '^[6-9]\d{9}$'
+      example: "9876543210"
+    EpochMs:
+      type: integer
+      format: int64
+      description: Epoch milliseconds
+      example: 1761300000000
+
+    Ok:
+      type: object
+      properties:
+        success: { type: boolean, example: true }
+        data: {}
+
+    Error:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: VALIDATION_FAILED }
+            message: { type: string, description: For logs only; map `code` to your i18n key }
+            fields:
+              type: object
+              additionalProperties: { type: array, items: { type: string } }
+              example: { email: ["Enter a valid email address"] }
+            retryAfter: { type: integer, description: Seconds, example: 30 }
+            attemptsLeft: { type: integer, example: 3 }
+            reason: { type: string, description: ACCOUNT_REJECTED / ACCOUNT_SUSPENDED only }
+
+    Account:
+      type: object
+      properties:
+        id: { type: string, example: "0192f000-7c3e-7a10-9b1d-2f6c1e0a4b11" }
+        name: { type: string, example: Ramji Prajapat }
+        mobile: { $ref: '#/components/schemas/Mobile' }
+        email: { type: string, nullable: true, description: "Always set for contractors; optional for workers", example: ramji.prajapat@gmail.com }
+        emailVerified: { type: boolean }
+        photoUrl: { type: string, nullable: true }
+        village: { type: string, nullable: true }
+        city: { type: string, nullable: true, example: Jaipur }
+        district: { type: string, nullable: true }
+        state: { type: string, nullable: true }
+        pincode: { type: string, nullable: true }
+        roles:
+          type: array
+          items: { type: string, enum: [contractor, worker] }
+        contractor:
+          type: object
+          nullable: true
+          description: Present when roles includes contractor
+          properties:
+            id: { type: string }
+            status: { type: string, enum: [pending_admin, active, rejected, suspended] }
+            rejectReason: { type: string, nullable: true }
+
+    Session:
+      type: object
+      properties:
+        accessToken: { type: string, description: "JWT, lives 15 minutes" }
+        refreshToken: { type: string, description: "Opaque, 30 days, rotated on each refresh" }
+        expiresAt: { $ref: '#/components/schemas/EpochMs' }
+        role: { type: string, enum: [contractor, worker] }
+        account: { $ref: '#/components/schemas/Account' }
+
+    OtpChallenge:
+      type: object
+      properties:
+        challengeId: { type: string, description: Pass back to the verify call }
+        emailMasked: { type: string, example: "ra•••@gmail.com" }
+        expiresAt: { $ref: '#/components/schemas/EpochMs' }
+        resendAfter: { $ref: '#/components/schemas/EpochMs' }
+        devOtp: { type: string, description: "Staging only (HAJRI_DEV_OTP=true): the code itself. Never in production.", example: "482913" }
+
+    OtpInput:
+      type: object
+      required: [challengeId, otp]
+      properties:
+        challengeId: { type: string }
+        otp: { type: string, example: "482913" }
+
+    WorkerLinkCounts:
+      type: object
+      description: Workers only. Contractors who already had this mobile and were asked to approve the link.
+      properties:
+        pendingLinks: { type: integer, example: 1 }
+        activeLinks: { type: integer, example: 0 }
+
+  responses:
+    Session:
+      description: Signed in
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Ok'
+              - type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Session' }
+    Account:
+      description: The account
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Ok'
+              - type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Account' }
+    Challenge:
+      description: OTP sent
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Ok'
+              - type: object
+                properties:
+                  data: { $ref: '#/components/schemas/OtpChallenge' }
+    Empty:
+      description: Done
+      content:
+        application/json:
+          example: { success: true, data: {} }
+    Error:
+      description: Error (see the endpoint's description for its codes)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationFailed:
+      description: VALIDATION_FAILED (per-field messages in `error.fields`) or another 400 code
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { success: false, error: { code: VALIDATION_FAILED, message: "The mobile field format is invalid.", fields: { mobile: ["The mobile field format is invalid."] } } }
+    OtpError:
+      description: OTP_INVALID or OTP_EXPIRED
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { success: false, error: { code: OTP_INVALID, message: Wrong code, fields: { otp: [Wrong code] }, attemptsLeft: 3 } }
+    TokenExpired:
+      description: TOKEN_EXPIRED — refresh once, then retry; if the refresh fails, log out
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { success: false, error: { code: TOKEN_EXPIRED, message: "Access token is missing, expired or invalid." } }
+    NotFound:
+      description: NOT_FOUND / CHALLENGE_NOT_FOUND
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: MOBILE_TAKEN / EMAIL_TAKEN / ACCOUNT_EXISTS_OTHER_ROLE
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { success: false, error: { code: MOBILE_TAKEN, message: This mobile number already has an account., fields: { mobile: [This mobile number already has an account.] } } }
+    RateLimited:
+      description: RATE_LIMITED / TOO_MANY_ATTEMPTS / RESEND_TOO_SOON / OTP_LOCKED (`error.retryAfter` seconds when known)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { success: false, error: { code: RESEND_TOO_SOON, message: Wait before asking for a new code., retryAfter: 22 } }
